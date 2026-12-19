@@ -15,9 +15,14 @@ shape, so a spec can bind to ``/derived/context/...`` without a missing key::
         "note": str | null,
       },
       "news":     [{"id", "title", "source", "url", "publishedAt", "relevance", "tags"}],
-      "plan":     [{"id", "date", "title", "detail", "source", "status"}],
+      "plan":     [{"id", "date", "title", "detail", "source", "status", "amount", "account"}],
       "insights": [{"id", "kind", "title", "body", "date", "source", "amount"}],
     }
+
+A plan step's ``amount`` (signed: negative leaves cash) and ``account`` (the
+ledger path of the cash account it moves) are both null unless the step moves
+cash directly; a step with both, a date and a status other than ``done``
+becomes a ``step`` event in ``plan.events`` (see ``snapshot._step_events``).
 
 ``changePct`` and ``weight`` are fractions (0.0123 is +1.23%). A missing or
 unreadable file, or a section of the wrong type, reads as empty lists and
@@ -223,6 +228,8 @@ def _plan(raw: dict) -> dict:
         "detail": _str(raw, "detail", MAX_TEXT, required=False),
         "source": _str(raw, "source", MAX_SOURCE),
         "status": _enum(raw, "status", PLAN_STATUSES),
+        "amount": _opt_num(raw, "amount"),
+        "account": _opt_str(raw, "account", MAX_SOURCE),
     }
 
 

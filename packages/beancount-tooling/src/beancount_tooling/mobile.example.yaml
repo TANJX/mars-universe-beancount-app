@@ -25,8 +25,8 @@ accounts:
   cash_exclude: ["Assets:Checking:Commuter"]
 
 plan:
-  # Last day the plan covers: `until` while it is still ahead, else `days` past
-  # the as-of date. Either key may be left out (days defaults to 50).
+  # Last day the plan covers: `days` past the as-of date, or `until` when that is
+  # later. Either key may be left out (days defaults to 50).
   horizon: { until: 2030-12-31, days: 50 }
   # Relabel future-dated (forecast) entries, first match wins. Conditions:
   # payee_prefix, payee_contains (both test the payee, or the narration when there
@@ -67,11 +67,14 @@ emergency_fund:
 goals:
   # measure.type:
   #   balance        current balance of `account` (and its sub-accounts)
-  #   contributions  USD paid into `account` during `year` (default: the as-of
-  #                  year) from salary, checking, savings or a clearing account
-  #   card_spend     charges on the card `account` since `since`, skipping payees
-  #                  containing any exclude_payee_contains (case-insensitive) and
-  #                  entries that post to any exclude_accounts
+  #   contributions  Posted deposits credited to `year` (default: the as-of year).
+  #                  Posting or transaction contribution: and tax-year: metadata
+  #                  take precedence over cash and payroll funding and calendar year.
+  #                  Give each year a unique id. Future years appear on Jan 1.
+  #   card_spend     Posted charges less refunds and rebate credits from `since`
+  #                  through `due`, inclusive. Exclude payees by case-insensitive
+  #                  substring. exclude_accounts removes the entire transaction,
+  #                  including a split purchase with a fee on just one posting.
   - id: ira
     name: "Roth IRA 2030"
     target: 7500

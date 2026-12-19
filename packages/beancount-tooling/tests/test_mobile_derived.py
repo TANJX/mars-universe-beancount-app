@@ -84,6 +84,7 @@ def test_build_derived_matches_the_contract(tmp_path):
     assert [c["name"] for c in d["cardsDue"]] == ["Card C", "Card B", "Card F"]
     assert d["cardsDue"][0] == {
         "name": "Card C", "due": "2030-03-15", "statement": 100.0, "fundedBy": None,
+        "planned": None, "payments": [],
     }
 
     assert [(n["date"], n["kind"]) for n in d["needsYou"]] == [
@@ -350,3 +351,40 @@ def test_inputs_signature_moves_with_a_commit(tmp_path):
     for p, m in kept.items():
         os.utime(p, ns=(m, m))
     assert inputs_signature(tmp_path) != before
+
+
+def test_cards_follow_the_plans_payment_events(tmp_path):
+    """A card the plan pays reads the same in derived as in plan.events: the
+    plan's dates, amounts and banks, with the statement named when they differ."""
+    events = [
+        # Card B: two plans from two banks, 8.00 short of the 400.00 statement.
+        {"date": "2030-03-20", "kind": "card", "basis": "statement", "amount": -300.0,
+         "account": "Liabilities:Credit:Card B", "fundedBy": "Checking-A",
+         "fundedByName": "Checking A", "balance": 1700.0},
+        {"date": "2030-03-24", "kind": "card", "basis": "statement", "amount": -92.0,
+         "account": "Liabilities:Credit:Card B", "fundedBy": "Checking-Z",
+         "fundedByName": "Checking Z", "balance": 1608.0},
+        # Card C: one event for the whole statement.
+        {"date": "2030-03-15", "kind": "card", "basis": "statement", "amount": -100.0,
+         "account": "Liabilities:Credit:Card C", "fundedBy": None, "balance": 1508.0},
+        # Not a statement payment: ignored.
+        {"date": "2030-03-28", "kind": "card", "basis": "unbilled", "amount": -50.0,
+         "account": "Liabilities:Credit:Card C", "balance": 1458.0},
+    ]
+    snap = _snap()
+    snap["plan"] = {**snap["plan"], "horizon": "2030-03-31", "events": events}
+    d = build_derived(snap, tmp_path)
+    by_name = {c["name"]: c for c in d["cardsDue"]}
+    assert by_name["Card B"]["planned"] == 392.0
+    assert by_name["Card B"]["payments"] == [
+        {"date": "2030-03-20", "amount": 300.0, "fundedBy": "Checking A"},
+        {"date": "2030-03-24", "amount": 92.0, "fundedBy": "Checking Z"},
+    ]
+    assert by_name["Card C"]["planned"] == 100.0
+    assert by_name["Card F"]["planned"] is None
+    cards = [(n["date"], n["detail"]) for n in d["needsYou"] if n["kind"] == "card"]
+    assert cards == [
+        ("2030-03-15", "$100.00 from checking"),
+        ("2030-03-20", "$300.00 from Checking A, statement $400.00"),
+        ("2030-03-24", "$92.00 from Checking Z, statement $400.00"),
+    ]

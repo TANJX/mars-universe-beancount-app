@@ -8,8 +8,10 @@ value:
 - ``paceDelta``: flexible spend month to date minus the usual spend by today
   (negative means under usual).
 - ``needsYou``: card statements due within 21 days and key dates within 30
-  days, soonest first.
-- ``cardsDue``: open card statements (statement over 1) sorted by due date.
+  days, soonest first. A card the plan pays is listed by its planned payments
+  (date, amount, bank), so it agrees with ``plan.events``.
+- ``cardsDue``: open card statements (statement over 1) sorted by due date,
+  each with ``planned`` and ``payments`` from the plan's card events.
 - ``cashProjection``: projected cash for every day from ``asOf`` to the plan
   horizon, stepping at each plan event's running balance.
 - ``stale``: accounts whose latest fetch was a SKIP, from
@@ -74,9 +76,40 @@ def usd(n: float, digits: int = 0) -> str:
     return f"{MINUS if n < 0 else ''}${s}"
 
 
+def _statement_payments(snapshot: dict) -> dict[str, list[dict]]:
+    """The plan's payment events for each card's open statement, keyed by the
+    card's short name (the tail of the event's account path)."""
+    out: dict[str, list[dict]] = {}
+    for e in (snapshot.get("plan") or {}).get("events") or []:
+        if not isinstance(e, dict) or e.get("kind") != "card" or e.get("basis") != "statement":
+            continue
+        account = e.get("account")
+        if not isinstance(account, str) or not _date(e.get("date")):
+            continue
+        out.setdefault(account, []).append(e)
+    return out
+
+
+def _payments_for(card: dict, by_account: dict[str, list[dict]]) -> list[dict]:
+    name = card.get("name")
+    if not isinstance(name, str) or not name:
+        return []
+    for account, events in by_account.items():
+        if account == name or account.endswith(":" + name):
+            return events
+    return []
+
+
 def cards_due(snapshot: dict) -> list[dict]:
-    """Open card statements (statement over 1), soonest due first."""
+    """Open card statements (statement over 1), soonest due first.
+
+    ``planned`` is what the plan pays toward the statement inside the horizon
+    (the sum of its card events, which follow the planner's payment plans), or
+    None when the plan has no event for it. ``payments`` are those events as
+    ``{date, amount, fundedBy}``, so every reader shows the same dates, amounts
+    and banks as the plan."""
     accounts = (snapshot.get("cards") or {}).get("accounts") or []
+    by_account = _statement_payments(snapshot)
     out = []
     for c in accounts:
         if not isinstance(c, dict) or not _date(c.get("due")):
@@ -84,12 +117,22 @@ def cards_due(snapshot: dict) -> list[dict]:
         statement = _num(c.get("statement"))
         if statement <= 1:
             continue
+        payments = [
+            {
+                "date": e["date"],
+                "amount": round(abs(_num(e.get("amount"))), 2),
+                "fundedBy": e.get("fundedByName") or e.get("fundedBy") or None,
+            }
+            for e in _payments_for(c, by_account)
+        ]
         out.append(
             {
                 "name": c.get("displayName") or c.get("name") or "",
                 "due": c["due"],
                 "statement": statement,
                 "fundedBy": c.get("fundedBy") or None,
+                "planned": round(sum(p["amount"] for p in payments), 2) if payments else None,
+                "payments": payments,
             }
         )
     out.sort(key=lambda c: c["due"])
@@ -97,16 +140,38 @@ def cards_due(snapshot: dict) -> list[dict]:
 
 
 def needs_you(snapshot: dict, due: list[dict], asof: dt.date) -> list[dict]:
-    """Card statements due soon and key dates coming up, soonest first."""
+    """Card statements due soon and key dates coming up, soonest first.
+
+    A card whose statement the plan pays gets one item per planned payment
+    (its date, amount and bank), and the detail names the statement balance
+    when the plan pays a different total. A card with no planned payment gets
+    one item for the statement on its due date."""
     items = []
     for c in due:
         d = _date(c["due"])
-        if d is not None and (d - asof).days <= CARD_WINDOW_DAYS:
+        if d is None or (d - asof).days > CARD_WINDOW_DAYS:
+            continue
+        payments = c.get("payments") or []
+        if not payments:
             items.append(
                 {
                     "date": c["due"],
                     "title": f"{c['name']} statement",
                     "detail": f"{usd(c['statement'], 2)} from {c['fundedBy'] or 'checking'}",
+                    "kind": "card",
+                }
+            )
+            continue
+        differs = abs(_num(c.get("planned")) - c["statement"]) >= 0.005
+        for p in payments:
+            detail = f"{usd(p['amount'], 2)} from {p['fundedBy'] or 'checking'}"
+            if differs:
+                detail += f", statement {usd(c['statement'], 2)}"
+            items.append(
+                {
+                    "date": p["date"],
+                    "title": f"{c['name']} statement",
+                    "detail": detail,
                     "kind": "card",
                 }
             )

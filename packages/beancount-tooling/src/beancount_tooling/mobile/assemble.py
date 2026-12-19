@@ -16,7 +16,7 @@ from pathlib import Path
 
 from beancount_tooling import billing
 from beancount_tooling.mobile.config import CONFIG_FILENAME, MobileConfig, load_config
-from beancount_tooling.mobile.context import CONTEXT_RELATIVE
+from beancount_tooling.mobile.context import CONTEXT_RELATIVE, read_context
 from beancount_tooling.mobile.derived import (
     FETCH_STATUS_RELATIVE,
     FINDINGS_RELATIVE,
@@ -259,6 +259,7 @@ def assemble_snapshot(
         logos=load_resolver(config_dir / UI_CONFIG_FILENAME),
         logo_token=logo_token,
         leave=read_leave(ledger_dir),
+        plan_steps=read_context(config_dir)["plan"],
     )
     snapshot["derived"] = build_derived(snapshot, ledger_dir, config_dir=config_dir)
     return snapshot

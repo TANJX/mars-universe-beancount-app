@@ -35,7 +35,7 @@ MOBILE_YAML = """\
 accounts:
   cash_exclude: ["Assets:Checking:Commuter"]
 plan:
-  horizon: { until: 2030-07-31, days: 45 }
+  horizon: { until: 2030-07-31, days: 30 }
   events:
     - match: { payee_prefix: "Acme Corp" }
       label: "Paycheck"

@@ -35,6 +35,8 @@ PLAN = {
     "detail": "Sign by the 20th",
     "source": "docs/planning/short-term.md#housing",
     "status": "upcoming",
+    "amount": None,
+    "account": None,
 }
 INSIGHT = {
     "id": "i1",
@@ -306,3 +308,15 @@ def test_inputs_signature_moves_with_context(tmp_path):
     before = inputs_signature(tmp_path, other)
     _write(other, {})
     assert inputs_signature(tmp_path, other) != before
+
+
+def test_plan_step_amount_and_account_are_optional():
+    base = {"id": "s", "date": "2030-03-12", "title": "T", "source": "doc", "status": "due"}
+    plain = parse_context({"plan": [base]})["plan"][0]
+    assert plain["amount"] is None and plain["account"] is None
+    cash = parse_context(
+        {"plan": [{**base, "amount": -1500, "account": "Assets:Checking:Harbor"}]}
+    )["plan"][0]
+    assert cash["amount"] == -1500.0 and cash["account"] == "Assets:Checking:Harbor"
+    # A malformed amount drops the record, like any other field.
+    assert parse_context({"plan": [{**base, "amount": "1500"}]})["plan"] == []

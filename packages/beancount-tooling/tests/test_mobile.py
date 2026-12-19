@@ -279,6 +279,15 @@ def test_horizon_falls_back_to_days_once_until_has_passed():
     assert cfg.horizon(mobile_ledger.ASOF).isoformat() == "2030-06-28"
 
 
+def test_horizon_never_shrinks_below_days_as_until_gets_close():
+    # ASOF is 2030-06-18: `until` is 12 days out, the floating window is 30.
+    cfg = parse_config({"plan": {"horizon": {"until": "2030-06-30", "days": 30}}})
+    assert cfg.horizon(mobile_ledger.ASOF).isoformat() == "2030-07-18"
+    # A far `until` still wins.
+    cfg = parse_config({"plan": {"horizon": {"until": "2030-12-31", "days": 30}}})
+    assert cfg.horizon(mobile_ledger.ASOF).isoformat() == "2030-12-31"
+
+
 @pytest.mark.parametrize(
     "doc, message",
     [
@@ -818,12 +827,12 @@ def test_bundled_merchants_match_the_web_defaults():
         pytest.skip("web app sources not present")
     body = source.read_text(encoding="utf-8").split("MERCHANT_DEFAULTS")[-1]
     web = []
-    for block in re.findall(r"\{(.*?)\}", body, re.S):
+    for block in re.findall(r"\{(.*?)\}", body, re.DOTALL):
         name = re.search(r'name:\s*"([^"]+)"', block)
         if not name:
             continue
         domain = re.search(r'domain:\s*"([^"]+)"', block)
-        aliases = re.search(r"aliases:\s*\[(.*?)\]", block, re.S)
+        aliases = re.search(r"aliases:\s*\[(.*?)\]", block, re.DOTALL)
         web.append(
             (
                 name.group(1),
@@ -1088,8 +1097,8 @@ def test_clean_and_empty_payees_pass_through(payee, narration, ctx):
 
 def test_personal_labels_win_and_only_fill_an_empty_narration():
     labels = (
-        payees.PayeeLabel(re.compile(r"^C\d+ Globex\b", re.I), "Globex", "Payroll"),
-        payees.PayeeLabel(re.compile(r"^Zelle Payment From J Avery\b", re.I), "Jordan"),
+        payees.PayeeLabel(re.compile(r"^C\d+ Globex\b", re.IGNORECASE), "Globex", "Payroll"),
+        payees.PayeeLabel(re.compile(r"^Zelle Payment From J Avery\b", re.IGNORECASE), "Jordan"),
     )
     raw = "C123456 GLOBEX PAYROLL"
     assert payees.display(raw, "", Ctx(kind="income"), labels).payee == "Globex"

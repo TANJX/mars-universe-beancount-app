@@ -220,11 +220,13 @@ class MobileConfig:
     path: Path | None = None
 
     def horizon(self, asof: dt.date) -> dt.date:
-        """Last day the plan covers: ``until`` while it is still ahead, else
-        ``days`` from the as-of date."""
-        if self.horizon_until is not None and self.horizon_until > asof:
+        """Last day the plan covers: ``days`` from the as-of date, or
+        ``until`` when that is later. The window never shrinks below ``days``
+        as ``until`` gets close."""
+        floating = asof + dt.timedelta(days=self.horizon_days)
+        if self.horizon_until is not None and self.horizon_until > floating:
             return self.horizon_until
-        return asof + dt.timedelta(days=self.horizon_days)
+        return floating
 
 
 def _mapping(value: Any, where: str) -> dict:

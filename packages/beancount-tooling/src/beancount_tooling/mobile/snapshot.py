@@ -38,10 +38,11 @@ from beancount_tooling.mobile.config import (
     MEASURE_BALANCE,
     MEASURE_CARD_SPEND,
     MEASURE_CONTRIBUTIONS,
-    MobileConfig,
     Goal,
+    MobileConfig,
 )
 from beancount_tooling.mobile.equity import build_equity, vest_key_date
+from beancount_tooling.mobile.goals import card_spend, contributions
 from beancount_tooling.mobile.leave import LeaveFiles, build_leave
 from beancount_tooling.mobile.logos import LogoResolver, url_template
 from beancount_tooling.mobile.payees import PayeeLabel, RowContext
@@ -800,10 +801,10 @@ def _build_upcoming(
     horizon: dt.date,
     labels: tuple[PayeeLabel, ...] | None = None,
 ) -> list[dict]:
-    """Future-dated entries (forecasts) that touch checking or a card. A label
+    """Future-dated entries (forecasts) that touch cash or a card. A label
     cleaned for display keeps the ledger's text in ``rawLabel``, which is what
     the plan's event rules match."""
-    legs_in = cfg.accounts.checking + cfg.accounts.cards
+    legs_in = cfg.accounts.cash + cfg.accounts.cards
     out = []
     for t in led.future:
         if t.date > horizon:
@@ -830,8 +831,12 @@ def _build_upcoming(
             kind = "income"
         elif only_outside:
             kind = "in" if outside > 0 else "out"
-        elif abs(net) < Decimal("0.005"):
+        elif abs(net) < Decimal("0.005") and any(
+            p.account.startswith(cfg.accounts.cards) for p in legs
+        ):
             kind = "card payment"
+        elif abs(net) < Decimal("0.005"):
+            kind = "transfer"
         else:
             kind = "in" if net > 0 else "out"
         amount = net if kind != "card payment" else max(p.units.number for p in legs)
@@ -847,6 +852,24 @@ def _build_upcoming(
         }
         if abs(outside) >= Decimal("0.005"):
             row["nonCashAmount"] = _r2(outside)
+        cash_legs = [
+            {"account": p.account, "amount": _r2(p.units.number)}
+            for p in legs
+            if cfg.accounts.is_cash(p.account)
+        ]
+        if cash_legs:
+            row["cashLegs"] = cash_legs
+        if kind == "card payment" and len(legs) == 2 and len(cash_legs) == 1:
+            # The cash posting can appear first or last in the transaction.
+            card = next(
+                (p for p in legs if p.account.startswith(cfg.accounts.cards)), None
+            )
+            if (
+                card is not None
+                and card.units.number > 0
+                and cash_legs[0]["amount"] < 0
+            ):
+                row["cardAccount"] = card.account
         out.append(
             _shown(row, labels, None, title="label", note="note", raw="rawLabel")
         )
@@ -1115,57 +1138,32 @@ def _build_activity(
 # ---- goals and plan -----------------------------------------------------------
 
 
-def _goal_value(goal: Goal, led: _Ledger, cfg: MobileConfig) -> Decimal:
+def _goal_activity(
+    goal: Goal, led: _Ledger, cfg: MobileConfig, labels: tuple[PayeeLabel, ...] | None
+) -> tuple[Decimal, list[dict]]:
+    """Keep the amount and its ledger trail together. No inferred Swift matches."""
     m = goal.measure
     if m.type == MEASURE_BALANCE:
-        return led.balance(m.account)
+        return led.balance(m.account), []
     if m.type == MEASURE_CONTRIBUTIONS:
-        year = m.year or led.asof.year
-        funding = cfg.accounts.cash + cfg.accounts.clearing
-        total = ZERO
-        for t in led.past:
-            if t.date.year != year:
-                continue
-            from_salary = any(
-                p.account.startswith(cfg.accounts.salary) for p in t.postings
-            )
-            from_cash = any(
-                p.account.startswith(funding) and p.units.number < 0 for p in t.postings
-            )
-            if from_salary or from_cash:
-                total += sum(
-                    (
-                        p.units.number
-                        for p in t.postings
-                        if p.account.startswith(m.account)
-                        and p.units.currency == "USD"
-                        and p.units.number > 0
-                    ),
-                    ZERO,
-                )
-        return total
-    if m.type == MEASURE_CARD_SPEND:
-        total = ZERO
-        for t in led.past:
-            if m.since and t.date < m.since:
-                continue
-            payee = (t.payee or "").lower()
-            if any(s in payee for s in m.exclude_payee_contains):
-                continue
-            if m.exclude_accounts and any(
-                p.account.startswith(m.exclude_accounts) for p in t.postings
-            ):
-                continue
-            total -= sum(
-                (
-                    p.units.number
-                    for p in t.postings
-                    if p.account == m.account and p.units.number < 0
-                ),
-                ZERO,
-            )
-        return total
-    raise ValueError(f"unknown measure {m.type}")
+        items = contributions(
+            led.past, cfg.accounts, m.account, m.year or led.asof.year
+        )
+    elif m.type == MEASURE_CARD_SPEND:
+        items = card_spend(led.past, goal)
+    else:
+        raise ValueError(f"unknown measure {m.type}")
+    rows = []
+    value = ZERO
+    for tx, amount in items:
+        value += amount
+        label, note = _label(tx)
+        if labels is not None:
+            label = payee_display(label, note, None, labels).payee
+        rows.append(
+            {"date": tx.date.isoformat(), "label": label, "amount": _r2(amount)}
+        )
+    return value, rows[::-1]
 
 
 def _goal_row(
@@ -1191,17 +1189,31 @@ def _goal_row(
     return row
 
 
-def _build_goals(led: _Ledger, cfg: MobileConfig) -> list[dict]:
+def _build_goals(
+    led: _Ledger, cfg: MobileConfig, labels: tuple[PayeeLabel, ...] | None
+) -> list[dict]:
     goals = []
     ef = cfg.emergency_fund
     if ef is not None:
-        goals.append(
-            _goal_row("ef", ef.name, led.balance(ef.account), ef.target, None, ef.note)
+        row = _goal_row(
+            "ef", ef.name, led.balance(ef.account), ef.target, None, ef.note
         )
+        row.update(measure=MEASURE_BALANCE, account=ef.account)
+        goals.append(row)
     for g in cfg.goals:
-        goals.append(
-            _goal_row(g.id, g.name, _goal_value(g, led, cfg), g.target, g.due, g.note)
-        )
+        m = g.measure
+        if m.type == MEASURE_CONTRIBUTIONS and m.year and m.year > led.asof.year:
+            continue
+        value, items = _goal_activity(g, led, cfg, labels)
+        row = _goal_row(g.id, g.name, value, g.target, g.due, g.note)
+        if items:
+            row["entries"] = items
+        row.update(measure=m.type, account=m.account)
+        if m.type == MEASURE_CONTRIBUTIONS:
+            row["year"] = m.year or led.asof.year
+        if m.since:
+            row["since"] = m.since.isoformat()
+        goals.append(row)
     return goals
 
 
@@ -1261,6 +1273,7 @@ def _card_events(
             "account": c["account"],
             "fundedBy": short or None,
             "fundedByName": funded or None,
+            "fundingAccount": funder or None,
             "amount": -_r2(amount),
             "basis": basis,
         }
@@ -1345,6 +1358,159 @@ def _card_events(
     return out
 
 
+def _step_events(
+    led: _Ledger,
+    cfg: MobileConfig,
+    names: _Names,
+    steps: list[dict] | None,
+    limit: str,
+) -> list[dict]:
+    """Plan events for the agent's plan steps that move cash directly.
+
+    A step counts when it has a date, a non-zero ``amount``, an ``account``
+    that is counted as cash and a status other than ``done``. Card-paid steps
+    carry no amount: their cash arrives through the card's own events. A step
+    still open after its date moves to the day after ``asOf``. A step is left
+    out once a posted or bank-pending row on its account moves the same
+    amount within ``PLAN_GRACE_DAYS`` of its date, so it is never counted
+    twice."""
+    out: list[dict] = []
+    floor = led.asof + dt.timedelta(days=1)
+    for step in steps or []:
+        amount, account = step.get("amount"), step.get("account")
+        if step.get("status") == "done" or not step.get("date"):
+            continue
+        if not isinstance(amount, (int, float)) or isinstance(amount, bool):
+            continue
+        if not isinstance(account, str) or not cfg.accounts.is_cash(account):
+            continue
+        signed = Decimal(str(amount)).quantize(Decimal("0.01"))
+        if signed == 0:
+            continue
+        try:
+            day = dt.date.fromisoformat(step["date"])
+        except ValueError:
+            continue
+        posted = any(
+            (t.flag == "*" or (t.flag == "!" and (t.meta or {}).get("pending")))
+            and abs((t.date - day).days) <= PLAN_GRACE_DAYS
+            and any(
+                p.account == account
+                and p.units.currency == "USD"
+                and (p.units.number < 0) == (signed < 0)
+                and abs(p.units.number - signed) <= PLAN_TOLERANCE
+                for p in t.postings
+            )
+            for t in led.past
+        )
+        if posted:
+            continue
+        date = max(day, floor).isoformat()
+        if date > limit:
+            continue
+        direction = "from" if signed < 0 else "to"
+        out.append(
+            {
+                "date": date,
+                "label": step.get("title") or "",
+                "note": f"Planned, {direction} {names.display(account)}",
+                "amount": float(signed),
+                "kind": "step",
+                "account": account,
+                "stepId": step.get("id"),
+                "_paycheck": False,
+            }
+        )
+    return out
+
+
+def _project_funding(
+    events: list[dict], led: _Ledger, names: _Names, cfg: MobileConfig
+) -> None:
+    """Project named banks separately, keeping split deposits and intraday timing.
+
+    A payment that would overdraw its source without that day's inflows
+    depends on those deposits clearing first. Never guess an unknown source.
+    """
+    balances = {a: n for a, n in led.now.items() if cfg.accounts.is_cash(a)}
+    inflows: dict[str, Decimal] = collections.defaultdict(Decimal)
+    day = None
+    for event in events:
+        if event["date"] != day:
+            day = event["date"]
+            inflows.clear()
+        legs = event.pop("_legs", [])
+        if event["kind"] in ("step", "card"):
+            account = (
+                event.get("fundingAccount")
+                if event["kind"] == "card"
+                else event.get("account")
+            )
+            if account and cfg.accounts.is_cash(account):
+                legs = [{"account": account, "amount": event["amount"]}]
+        if not legs:
+            continue
+        funding = []
+        for leg in legs:
+            account = leg["account"]
+            change = Decimal(str(leg["amount"]))
+            before = balances.get(account, ZERO)
+            after = before + change
+            balances[account] = after
+            funding.append(
+                {
+                    **leg,
+                    "name": names.display(account),
+                    "before": _r2(before),
+                    "after": _r2(after),
+                    "sameDayInflow": _r2(inflows[account]),
+                    "depositFirst": change < 0
+                    and after >= 0
+                    and after < inflows[account],
+                }
+            )
+            if change > 0:
+                inflows[account] += change
+        event["funding"] = funding
+
+
+def _unmatched_forecasts(
+    upcoming: list[dict], card_events: list[dict], names: _Names
+) -> list[dict]:
+    """Keep one cash debit when a forecast names the same planned card payment.
+
+    Match one-to-one on card, day, amount and any known bank. The statement
+    event retains its billing details. The ledger can supply a missing bank.
+    Leave ambiguous multi-leg transfers and other dates alone.
+    """
+    matched: set[int] = set()
+    remaining = []
+    for row in upcoming:
+        if not (card := row.get("cardAccount")):
+            remaining.append(row)
+            continue
+        (leg,) = row["cashLegs"]
+        bank = leg["account"]
+        for i, event in enumerate(card_events):
+            if (
+                i not in matched
+                and event["account"] == card
+                and event["date"] == row["date"]
+                and event["amount"] == leg["amount"]
+                and event.get("fundingAccount") in (None, bank)
+            ):
+                matched.add(i)
+                if not event.get("fundingAccount"):
+                    event["fundingAccount"] = bank
+                    event["fundedBy"] = bank.split(":")[-1]
+                    event["fundedByName"] = names.display(bank)
+                    event["note"] = f"Card payment from {event['fundedByName']}"
+                break
+        else:
+            remaining.append(row)
+    return remaining
+
+
 def _build_events(
     cfg: MobileConfig,
     names: _Names,
@@ -1358,11 +1524,20 @@ def _build_events(
     expected: dict | None = None,
     card_plans: dict[str, list[dict]] | None = None,
     cc_cards: dict | None = None,
+    steps: list[dict] | None = None,
 ) -> tuple[list[dict], dict | None]:
-    """Dated cash events through the horizon, with the running cash balance."""
+    """Dated cash events through the horizon, with the running cash balance.
+    ``steps`` are ready-made events for the agent's plan steps (``_step_events``)."""
     out: list[dict] = []
     merged: dict[tuple[int, str], dict] = {}
-    for u in upcoming:
+    limit = horizon.isoformat()
+    card_events = []
+    for c in cards:
+        default = (cc_cards or {}).get(c["account"], {}).get("fundingAccount")
+        card_events += _card_events(
+            c, asof, limit, expected, card_plans, names, default
+        )
+    for u in _unmatched_forecasts(upcoming, card_events, names):
         rule_i, rule = next(
             (
                 (i, r)
@@ -1371,7 +1546,13 @@ def _build_events(
             ),
             (None, None),
         )
-        default_kind = "pay" if u["amount"] > 0 else "bill"
+        # A future card purchase doesn't leave cash until a payment is due.
+        # A transfer can move money between two banks without changing cash.
+        legs = u.get("cashLegs", [])
+        cash_delta = _r2(sum((Decimal(str(leg["amount"])) for leg in legs), ZERO))
+        default_kind = (
+            "info" if cash_delta == 0 else "pay" if cash_delta > 0 else "bill"
+        )
         if rule is not None and rule.merge:
             e = merged.setdefault(
                 (rule_i, u["date"]),
@@ -1384,7 +1565,8 @@ def _build_events(
                     "_paycheck": rule.paycheck,
                 },
             )
-            e["amount"] += u["amount"]
+            e["amount"] += cash_delta
+            e.setdefault("_legs", []).extend(legs)
             continue
         e = {
             "date": u["date"],
@@ -1394,9 +1576,10 @@ def _build_events(
                 if rule and rule.note is not None
                 else names.display(u["accountPath"])
             ),
-            "amount": u["amount"],
+            "amount": cash_delta,
             "kind": (rule.kind if rule and rule.kind else default_kind),
             "_paycheck": bool(rule and rule.paycheck),
+            "_legs": legs,
         }
         outside = u.get("nonCashAmount")
         if outside is not None and abs(u["amount"]) < 0.005:
@@ -1412,15 +1595,14 @@ def _build_events(
         e["amount"] = _r2(e["amount"])
         e["kind"] = e["kind"] or ("pay" if e["amount"] > 0 else "bill")
         out.append(e)
-    limit = horizon.isoformat()
-    for c in cards:
-        default = (cc_cards or {}).get(c["account"], {}).get("fundingAccount")
-        out += _card_events(c, asof, limit, expected, card_plans, names, default)
+    out += card_events
     for k in key_dates:
         if k["date"] <= limit:
             out.append({**k, "amount": 0.0, "kind": "info", "_paycheck": False})
 
-    order = {"pay": 0, "info": 1, "bill": 2, "card": 3}
+    out += steps or []
+
+    order = {"pay": 0, "info": 1, "bill": 2, "step": 2, "card": 3}
     out.sort(key=lambda e: (e["date"], order[e["kind"]]))
 
     # What each paycheck also pays into retirement and benefit accounts: a
@@ -1476,8 +1658,12 @@ def build_snapshot(
     logo_token: str | None = None,
     clean_payees: bool = True,
     leave: LeaveFiles | None = None,
+    plan_steps: list[dict] | None = None,
 ) -> dict:
     """Build the snapshot dict.
+
+    ``plan_steps`` is the agent's plan (``context.json`` ``plan``, already
+    validated): steps that move cash directly become ``step`` plan events.
 
     ``cc_cards`` is the planner's per-card settings (``journal/plan/cc-cards.json``:
     ``paymentDueDay``, ``statementBalance``, ``fundingAccount`` keyed by account).
@@ -1549,7 +1735,8 @@ def build_snapshot(
     spend, income, savings_rate, spend_by_month = _build_spend(led, cfg)
     recent = _build_recent(led, cfg, logos, labels)
     upcoming = _build_upcoming(led, cfg, horizon, labels)
-    goals = _build_goals(led, cfg)
+    goals = _build_goals(led, cfg, labels)
+    annual = [g for g in goals if g.get("year") == asof.year]
     key_dates = [
         {"date": k.date.isoformat(), "label": k.label, "note": k.note}
         for k in cfg.key_dates
@@ -1594,7 +1781,9 @@ def build_snapshot(
         expected,
         plans_by_card,
         cc_cards,
+        _step_events(led, cfg, names, plan_steps, horizon.isoformat()),
     )
+    _project_funding(events, led, names, cfg)
     low = min(events, key=lambda e: e["balance"], default=None)
     if low is None or low["balance"] >= cash_total:
         low_out = {"date": asof.isoformat(), "balance": cash_total}
@@ -1602,6 +1791,13 @@ def build_snapshot(
         low_out = {"date": low["date"], "balance": low["balance"]}
 
     net_now = led.total(asof)
+    listed = sum(
+        group["total"] if group["kind"] == "asset" else -group["total"]
+        for group in groups.values()
+    )
+    statements_planned = -sum(
+        e["amount"] for e in events if e.get("basis") == "statement"
+    )
     invest_now = led.total(asof, a.investments)
     d30 = asof - dt.timedelta(days=30)
     out = {
@@ -1649,7 +1845,10 @@ def build_snapshot(
         "upcoming": upcoming,
         "goals": goals,
         "keyDates": key_dates,
-        "accounts": {"groups": [groups[gid] for gid, *_ in GROUPS]},
+        "accounts": {
+            "groups": [groups[gid] for gid, *_ in GROUPS],
+            "unlistedBalance": _r2(round(net_now, 2) - listed),
+        },
         "activity": _build_activity(
             led,
             cfg,
@@ -1661,6 +1860,14 @@ def build_snapshot(
         ),
         "plan": {
             "horizon": horizon.isoformat(),
+            "statementPayments": _r2(statements_planned),
+            "contributions": {
+                "year": asof.year,
+                "value": _r2(sum(g["value"] for g in annual)),
+                "target": _r2(sum(g["target"] for g in annual)),
+            }
+            if annual
+            else None,
             "startCash": cash_total,
             "events": events,
             "low": low_out,
