@@ -49,23 +49,25 @@ if TYPE_CHECKING:
     from beancount_tooling.fetch.credentials import CredentialSource
 
 # ---------------------------------------------------------------------------
-# Site constants (confirmed 2026-11-13 unless marked UNVERIFIED)
+# Site constants (confirmed 2026-11-13, pages re-read after the 2026-12-21
+# redesign, unless marked UNVERIFIED)
 # ---------------------------------------------------------------------------
 
-BALANCE_URL = "https://x.com/i/money/balance"
-ACTIVITY_URL = "https://x.com/i/money/transactions"
+OVERVIEW_PATH = "/i/money/u/overview"
+BALANCE_URL = f"https://x.com{OVERVIEW_PATH}"
+ACTIVITY_URL = "https://x.com/i/money/u/activity"
 # A logged-out visit redirects to x.com/i/jf/onboarding/web?...&mode=login. An X
 # account that has no X Money lands on /i/money/onboarding (a QR code dialog).
 NO_ACCOUNT_PATH = "/i/money/onboarding"
 # The Money UI renders inside an open shadow root; Playwright locators pierce it.
-# The balance page shows the balance as a button named like "$1,234.56" (its
+# The overview page shows the balance as a button named like "$1,234.56" (its
 # inner text repeats the amount as animated digit fragments after the first
-# line) and a link "View all activity"; both appear only once the Money session
-# is verified.
-LOGGED_IN_MARKER = re.compile(r"^View all activity$")
+# line) and a link "Recent activity View all"; both appear only once the Money
+# session is verified.
+LOGGED_IN_MARKER = re.compile(r"^Recent activity\b")
 BALANCE_BUTTON = re.compile(r"^\$[\d,]+\.\d{2}$")
 ACTIVITY_HEADING = re.compile(r"^Activity$")
-TRANSACTION_LINKS = 'a[href^="/i/money/transactions/"]'
+TRANSACTION_LINKS = 'a[href^="/i/money/u/activity/"]'
 
 # The page's own transaction search (POST, application/grpc-web+proto).
 SEARCH_METHOD = "OrchestratorService/SearchTransactions"
@@ -452,8 +454,8 @@ class XMoneyFetcher(Fetcher):
             page.wait_for_timeout(int(POLL_SECONDS * 1000))
 
     def read_balance(self, page: Page, account: AccountConfig) -> Decimal | None:
-        if not is_logged_in(page) or "/i/money/balance" not in page.url:
-            with step("open the balance page"):
+        if not is_logged_in(page) or OVERVIEW_PATH not in page.url:
+            with step("open the overview page"):
                 page.goto(BALANCE_URL, wait_until="domcontentloaded")
                 _visible(
                     page.get_by_role("link", name=LOGGED_IN_MARKER)
@@ -498,12 +500,14 @@ class XMoneyFetcher(Fetcher):
                 _visible(
                     page.get_by_role("heading", name=ACTIVITY_HEADING)
                 ).first.wait_for(state="visible", timeout=STEP_TIMEOUT_MS)
+            # The page also makes an empty search call, so wait for listed rows,
+            # not just for a response.
+            links = page.locator(TRANSACTION_LINKS)
             for _ in range(STEP_TIMEOUT_MS // 500):
-                if bodies or problems:
+                if problems or (bodies and links.count()):
                     break
                 page.wait_for_timeout(500)
             page.wait_for_timeout(SCROLL_SETTLE_MS)
-            links = page.locator(TRANSACTION_LINKS)
             still = 0
             with step("scroll Activity to its end"):
                 for _ in range(SCROLL_ROUNDS):
