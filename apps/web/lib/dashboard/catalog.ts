@@ -133,6 +133,10 @@ export interface PlanStep {
   /** The planning doc it came from, e.g. "docs/plan.md#section". */
   source: string
   status: PlanStepStatus
+  /** Signed effect on cash and the cash account it hits; both null unless the
+   * step moves cash directly (then it is also a `step` event in `/plan/events`). */
+  amount?: number | null
+  account?: string | null
 }
 export const INSIGHT_KINDS = [
   "plan",

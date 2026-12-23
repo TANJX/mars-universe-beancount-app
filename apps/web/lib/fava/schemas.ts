@@ -194,7 +194,9 @@ const PortfolioHoldingSchema = z
     /** Commodity `asset-class:` metadata; null groups under "Unclassified". */
     assetClass: NullableString,
     units: z.number(),
-    price: z.number(),
+    /** Null when the commodity has no price directive (private stock, say);
+     * the server then carries `value` at cost. */
+    price: NullableNumber,
     cost: z.number(),
     value: z.number(),
   })

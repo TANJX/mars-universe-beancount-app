@@ -4,12 +4,14 @@
 // leaves both alone.
 //
 //   node --import ./apps/web/lib/runway/test/resolve-ts.mjs apps/web/scripts/dashboard-check.ts
-//     [--spec PATH] [--data PATH] [--no-write]
+//     [--spec PATH] [--data PATH] [--no-write] [--redesign]
 //
 // --spec checks another spec file instead of $LEDGER_DIR/config/dashboard/spec.json
 // and never writes,
 // --data uses a data document from disk instead of Fava / mobile-snapshot,
-// --no-write skips promoting and archiving.
+// --no-write skips promoting and archiving,
+// --redesign allows a spec that changes the lead or order of an issue that
+// already shipped today (only when Mars asks; same-day runs update).
 //
 // Writing also requires meta.issueDate to be today's local date, so a stale
 // spec.json left from an earlier day never overwrites that day's archive.
@@ -322,6 +324,33 @@ async function main() {
     const n = result.issues.filter((i) => i.severity === "error").length
     console.log(`\nFAIL: ${n} error(s). spec.lkg.json is unchanged.`)
     process.exit(1)
+  }
+
+  // Same-day guard: once today's issue shipped, later runs update it and
+  // never redesign it (Mars, 2026-11-25). The lead and the top-level order
+  // must match today's archive unless --redesign says Mars asked for one.
+  const shipped =
+    summary.meta?.issueDate === localToday()
+      ? readIssueSummary(dir, localToday())
+      : null
+  if (shipped && !args.includes("--redesign")) {
+    const was = shipped.topOrder.join(" > ")
+    const now = summary.topOrder.join(" > ")
+    const changed: string[] = []
+    if (shipped.lead?.key !== summary.lead?.key)
+      changed.push(
+        `lead ${describeElement(shipped.lead)} -> ${describeElement(summary.lead)}`
+      )
+    if (was !== now) changed.push(`order ${was} -> ${now}`)
+    if (changed.length > 0) {
+      console.log(
+        `\nFAIL: today's issue already shipped, and this spec redesigns it (${changed.join("; ")}). A same-day run updates the issue: keep its lead and order, edit only what is now wrong. Restore it with \`cp issues/${localToday()}.json spec.json\` and make the smallest edit. Pass --redesign only when Mars asks for a new layout. Nothing was written.`
+      )
+      process.exit(1)
+    }
+    console.log(
+      `\nsame-day update: lead and order match issues/${localToday()}.json`
+    )
   }
 
   const lkgPath = join(dir, "spec.lkg.json")

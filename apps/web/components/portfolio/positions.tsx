@@ -135,6 +135,19 @@ export function SleeveRow({
   )
 }
 
+/** Price and gain of a holding with no market price. It is valued at cost, so
+ * a "+$0" gain would claim a quote that does not exist. */
+function Unpriced() {
+  return (
+    <span
+      title="No market price; valued at cost"
+      className="text-right font-mono text-muted-foreground text-xs"
+    >
+      –
+    </span>
+  )
+}
+
 export function HoldingRow({
   h,
   weight,
@@ -159,10 +172,14 @@ export function HoldingRow({
       <span className="text-right">
         <Units value={h.units} />
       </span>
-      <Money
-        value={h.price}
-        className="text-right text-xs text-muted-foreground"
-      />
+      {h.price == null ? (
+        <Unpriced />
+      ) : (
+        <Money
+          value={h.price}
+          className="text-right text-xs text-muted-foreground"
+        />
+      )}
       <Money
         value={h.cost}
         className="text-right text-xs text-muted-foreground"
@@ -173,9 +190,13 @@ export function HoldingRow({
         className="text-right text-[13px]"
         maximumFractionDigits={0}
       />
-      <span className="text-right">
-        <Gain value={gain} pct={pct} className="justify-end text-xs" />
-      </span>
+      {h.price == null ? (
+        <Unpriced />
+      ) : (
+        <span className="text-right">
+          <Gain value={gain} pct={pct} className="justify-end text-xs" />
+        </span>
+      )}
       <WeightCell weight={weight} top={topWeight} />
     </div>
   )
