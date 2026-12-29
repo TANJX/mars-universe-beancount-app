@@ -40,6 +40,11 @@ normalize-payees *args:
 mobile-snapshot *args:
     uv run mobile-snapshot --web-env apps/web/.env.local {{args}}
 
+# Read-only check of planned cash moves: overdue ones, a plan and a forecast
+# that both count, and planned amounts copied into docs. Flags: --asof, --docs GLOB, --strict.
+plan-check *args:
+    uv run plan-check {{args}}
+
 # Stock price updater
 prices:
     uv run update-stock-price

@@ -25,7 +25,8 @@ export const CATALOG_VERSION = 4
 
 // ── Data shapes behind the bindings (snapshot schema 2 + /derived) ─────
 
-export type PlanEventKind = "pay" | "card" | "bill" | "info"
+// "step" is one of the planner's own moves: a one-off plan or a transfer.
+export type PlanEventKind = "pay" | "card" | "bill" | "info" | "step"
 export interface PlanEvent {
   id: string
   date: string
@@ -34,6 +35,8 @@ export interface PlanEvent {
   amount: number
   kind: PlanEventKind
   balance: number
+  // A transfer between two cash accounts: amount is 0, this is the sum moved.
+  moved?: number | null
   fundedByName?: string | null
 }
 export interface NeedsYouItem {
@@ -298,7 +301,7 @@ const components = {
       items: bound<PlanEvent[]>().describe("/plan/events"),
       limit: z.number().int().min(1).max(30).default(8),
       kinds: z
-        .array(z.enum(["pay", "card", "bill", "info"]))
+        .array(z.enum(["pay", "card", "bill", "info", "step"]))
         .min(1)
         .optional()
         .describe("only these event kinds; all when omitted"),
@@ -316,7 +319,7 @@ const components = {
     }),
     slots: [],
     description:
-      "Scheduled cash events in date order: paychecks, card payments, bills, reminders, each with its amount and the projected cash after it. kinds and withinDays filter the list. Handles an empty list itself.",
+      "Scheduled cash events in date order: paychecks (pay), card payments (card), bills (bill), reminders (info) and the planner's own one-off plans and transfers (step), each with its amount and the projected cash after it. kinds and withinDays filter the list. Handles an empty list itself.",
   },
   NeedsYou: {
     props: z.strictObject({

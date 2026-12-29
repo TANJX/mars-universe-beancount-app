@@ -16,7 +16,7 @@ from pathlib import Path
 
 from beancount_tooling import billing
 from beancount_tooling.mobile.config import CONFIG_FILENAME, MobileConfig, load_config
-from beancount_tooling.mobile.context import CONTEXT_RELATIVE, read_context
+from beancount_tooling.mobile.context import CONTEXT_RELATIVE
 from beancount_tooling.mobile.derived import (
     FETCH_STATUS_RELATIVE,
     FINDINGS_RELATIVE,
@@ -30,6 +30,7 @@ OUT_RELATIVE = Path("mobile") / "snapshot.json"
 CC_CARDS_RELATIVE = Path("journal") / "plan" / "cc-cards.json"
 CC_EXPECTED_RELATIVE = Path("journal") / "plan" / "cc-expected.json"
 PLANS_RELATIVE = Path("journal") / "plan" / "plans.jsonl"
+TRANSFERS_RELATIVE = Path("journal") / "plan" / "transfers.jsonl"
 STATEMENTS_RELATIVE = Path("statements")
 CONFIG_RELATIVE = Path("config")
 
@@ -40,7 +41,12 @@ CONFIG_RELATIVE = Path("config")
 DIRTY_IGNORED = ("config/dashboard", "docs", "mobile", ".claude", "CLAUDE.md")
 
 #: Files under the config directory that feed the snapshot.
-CONFIG_INPUTS = (CONFIG_FILENAME, UI_CONFIG_FILENAME, FINDINGS_RELATIVE, CONTEXT_RELATIVE)
+CONFIG_INPUTS = (
+    CONFIG_FILENAME,
+    UI_CONFIG_FILENAME,
+    FINDINGS_RELATIVE,
+    CONTEXT_RELATIVE,
+)
 
 #: Files and directories besides the journal and the config directory that
 #: feed the snapshot. A cache of the snapshot is stale when any of their
@@ -49,6 +55,7 @@ INPUTS_RELATIVE = (
     CC_CARDS_RELATIVE,
     CC_EXPECTED_RELATIVE,
     PLANS_RELATIVE,
+    TRANSFERS_RELATIVE,
     STATEMENTS_RELATIVE / "billing",
     STATEMENTS_RELATIVE / "leave",
     Path("journal") / "leave",
@@ -113,11 +120,10 @@ def _load_cc_cards(path: Path) -> dict:
     return doc if isinstance(doc, dict) else {}
 
 
-def _load_card_plans(path: Path) -> list[dict]:
-    """The planner's live card-payment plans (those tagged with a card).
-
-    ``plans.jsonl`` is an event log: the last ``save`` of an id wins and a
-    ``delete`` removes it."""
+def _load_live(path: Path) -> list[dict]:
+    """The live records of one of the planner's event logs (``plans.jsonl``,
+    ``transfers.jsonl``): the last ``save`` of an id wins and a ``delete``
+    removes it."""
     if not path.is_file():
         return []
     live: dict[str, dict] = {}
@@ -137,7 +143,7 @@ def _load_card_plans(path: Path) -> list[dict]:
             live.pop(ev["id"], None)
         elif ev.get("op") == "save":
             live[ev["id"]] = ev
-    return [p for p in live.values() if p.get("ccCardRef")]
+    return list(live.values())
 
 
 def _load_statements(ledger_dir: Path) -> dict[str, list[billing.Statement]]:
@@ -147,7 +153,10 @@ def _load_statements(ledger_dir: Path) -> dict[str, list[billing.Statement]]:
 
 def _now_iso() -> str:
     return (
-        dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        dt.datetime.now(dt.UTC)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
     )
 
 
@@ -164,7 +173,7 @@ def _git_dir(ledger_dir: Path) -> Path | None:
             except (OSError, UnicodeDecodeError):
                 return None
             if line.startswith("gitdir:"):
-                gd = Path(line[len("gitdir:"):].strip())
+                gd = Path(line[len("gitdir:") :].strip())
                 return gd if gd.is_absolute() else (d / gd).resolve()
             return None
     return None
@@ -182,7 +191,7 @@ def _git_paths(ledger_dir: Path) -> list[Path]:
     except (OSError, UnicodeDecodeError):
         head = ""
     if head.startswith("ref:"):
-        ref = head[len("ref:"):].strip()
+        ref = head[len("ref:") :].strip()
         # A worktree keeps branch refs in the common dir.
         common = gd
         try:
@@ -200,7 +209,9 @@ def inputs_signature(ledger_dir: Path, config_dir: Path | None = None) -> tuple:
     keys. Missing paths count as 0. ``config_dir`` defaults to
     ``<ledger>/config``."""
     ledger_dir = Path(ledger_dir)
-    config_dir = Path(config_dir) if config_dir is not None else config_dir_of(ledger_dir)
+    config_dir = (
+        Path(config_dir) if config_dir is not None else config_dir_of(ledger_dir)
+    )
     paths = [
         *(config_dir / rel for rel in CONFIG_INPUTS),
         *(ledger_dir / rel for rel in INPUTS_RELATIVE),
@@ -240,13 +251,16 @@ def assemble_snapshot(
     flag ignores that file (default ``mobile/snapshot.json``).
     """
     ledger_dir = Path(ledger_dir)
-    config_dir = Path(config_dir) if config_dir is not None else config_dir_of(ledger_dir)
+    config_dir = (
+        Path(config_dir) if config_dir is not None else config_dir_of(ledger_dir)
+    )
     if cfg is None:
         cfg = load_config(config_dir / CONFIG_FILENAME)
     meta = {
         "generatedAt": generated_at or _now_iso(),
         **ledger_meta(ledger_dir, out_path or ledger_dir / OUT_RELATIVE),
     }
+    plans = _load_live(ledger_dir / PLANS_RELATIVE)
     snapshot = build_snapshot(
         entries,
         cfg,
@@ -255,11 +269,12 @@ def assemble_snapshot(
         statements=_load_statements(ledger_dir),
         meta=meta,
         expected=_load_cc_cards(ledger_dir / CC_EXPECTED_RELATIVE),
-        card_plans=_load_card_plans(ledger_dir / PLANS_RELATIVE),
+        card_plans=[p for p in plans if p.get("ccCardRef")],
+        plans=[p for p in plans if not p.get("ccCardRef")],
+        transfers=_load_live(ledger_dir / TRANSFERS_RELATIVE),
         logos=load_resolver(config_dir / UI_CONFIG_FILENAME),
         logo_token=logo_token,
         leave=read_leave(ledger_dir),
-        plan_steps=read_context(config_dir)["plan"],
     )
     snapshot["derived"] = build_derived(snapshot, ledger_dir, config_dir=config_dir)
     return snapshot

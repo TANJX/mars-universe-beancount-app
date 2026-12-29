@@ -28,12 +28,14 @@ from __future__ import annotations
 import calendar
 import collections
 import datetime as dt
+import re
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any
 
 from beancount.core import data, prices
 
-from beancount_tooling import billing
+from beancount_tooling import billing, moves
 from beancount_tooling.mobile.config import (
     MEASURE_BALANCE,
     MEASURE_CARD_SPEND,
@@ -376,11 +378,19 @@ def _credited_since(led: _Ledger, card: str, closed: str) -> Decimal:
     )
 
 
-# A planner card-payment plan counts as paid once a bank row moves its money:
-# same account, within this many days of the plan date, amount within the
-# tolerance. Mirrors the web planner's matching (`merge.annotate_past_state`).
-PLAN_GRACE_DAYS = 3
-PLAN_TOLERANCE = Decimal("0.50")
+# A planned move counts as paid once a bank row moves its money: same account,
+# within the grace days of the plan date, amount within the tolerance. The web
+# planner decides it with the same function (``moves.annotate_past_state``).
+PLAN_GRACE_DAYS = moves.GRACE_DAYS
+PLAN_TOLERANCE = moves.TOLERANCE
+
+# An unmatched move this many days past its date stops counting in projected
+# cash. The planner's default window starts the same number of days back.
+MOVE_STALE_DAYS = 15
+
+# A ledger link (``^name``) typed into a plan's description ties the plan to a
+# ledger thread; it is not part of the label shown.
+_LINK = re.compile(r"\s*\^\S+")
 
 
 def _plan_amount(plan: dict) -> Decimal | None:
@@ -390,44 +400,99 @@ def _plan_amount(plan: dict) -> Decimal | None:
         return None
 
 
-def _index_card_plans(led: _Ledger, plans: list[dict] | None) -> dict[str, list[dict]]:
-    """The planner's card-payment plans by card, each copied with ``paid``.
+def _valid_date(value: Any) -> dt.date | None:
+    try:
+        return dt.date.fromisoformat(str(value))
+    except ValueError:
+        return None
 
-    A plan is paid when a bank row on its account (posted, or bank-pending:
-    ``!`` with ``pending:`` metadata) matches it; each row pays one plan.
-    Plans without a usable date, account or amount are dropped."""
-    rows: dict[str, list[list]] = collections.defaultdict(list)
+
+def _account_type(account: str) -> str:
+    """``Assets:Saving:Harbor`` -> ``saving``: the account's kind, lower-cased."""
+    parts = account.split(":")
+    return parts[1].lower() if len(parts) > 2 else parts[-1].lower()
+
+
+def _transfer_legs(transfers: list[dict] | None) -> list[dict]:
+    """Each planner transfer as two one-account moves, out of ``fromAccount``
+    and into ``toAccount``, with the ids the planner grid gives its legs."""
+    out: list[dict] = []
+    for tr in transfers or []:
+        amount = _plan_amount(tr)
+        src, dst = tr.get("fromAccount"), tr.get("toAccount")
+        if amount is None or not src or not dst or not tr.get("id"):
+            continue
+        base = {
+            "date": tr.get("date"),
+            "description": tr.get("description") or "",
+            "_transfer": tr["id"],
+        }
+        # The arriving leg first: on the day's running total the money is
+        # never missing between the two legs, so a transfer cannot set a false low.
+        out.append(
+            {
+                **base,
+                "id": f"{tr['id']}-to",
+                "account": dst,
+                "amount": str(amount),
+                "_other": src,
+            }
+        )
+        out.append(
+            {
+                **base,
+                "id": f"{tr['id']}-from",
+                "account": src,
+                "amount": str(-amount),
+                "_other": dst,
+            }
+        )
+    return out
+
+
+def _settled_moves(led: _Ledger, plans: list[dict]) -> set[str]:
+    """Ids of the planned moves a bank row has already paid.
+
+    One pass over every plan (card payments, one-off plans, transfer legs),
+    so two plans never claim the same row. Bank rows are posted ones and
+    bank-pending ones (``moves.is_bank_real``)."""
+    rows: dict[tuple[str, str], list[Decimal]] = collections.defaultdict(list)
     for t in led.past:
-        if not (t.flag == "*" or (t.flag == "!" and (t.meta or {}).get("pending"))):
+        if not moves.is_bank_real(t):
             continue
         for p in t.postings:
             if p.account.startswith("Assets:") and p.units.currency == "USD":
-                rows[p.account].append([t.date, p.units.number, False])
-    horizon = led.asof + dt.timedelta(days=PLAN_GRACE_DAYS)
+                rows[(t.date.isoformat(), p.account)].append(p.units.number)
+    usable = [
+        SimpleNamespace(
+            id=p["id"],
+            date=str(p["date"]),
+            account=p["account"],
+            amount=p.get("amount"),
+        )
+        for p in plans
+        if p.get("id") and p.get("account") and _valid_date(p.get("date"))
+    ]
+    status, _ = moves.annotate_past_state(usable, rows, led.asof)
+    return {i for i, state in status.items() if state == "realized"}
+
+
+def _index_card_plans(
+    plans: list[dict] | None, settled: set[str]
+) -> dict[str, list[dict]]:
+    """The planner's card-payment plans by card, each copied with ``paid``
+    (``_settled_moves``). Plans without a usable date, account or amount are
+    dropped."""
     out: dict[str, list[dict]] = collections.defaultdict(list)
     for plan in sorted(plans or [], key=lambda p: str(p.get("date"))):
-        amount = _plan_amount(plan)
-        try:
-            day = dt.date.fromisoformat(str(plan.get("date")))
-        except ValueError:
+        if (
+            _plan_amount(plan) is None
+            or _valid_date(plan.get("date")) is None
+            or not plan.get("account")
+            or not plan.get("ccCardRef")
+        ):
             continue
-        if amount is None or not plan.get("account") or not plan.get("ccCardRef"):
-            continue
-        best = None
-        if day <= horizon:
-            for row in rows.get(plan["account"], ()):
-                diff = abs(abs(row[1]) - amount)
-                if (
-                    not row[2]
-                    and row[1] < 0
-                    and abs((row[0] - day).days) <= PLAN_GRACE_DAYS
-                    and diff <= PLAN_TOLERANCE
-                    and (best is None or diff < best[0])
-                ):
-                    best = (diff, row)
-        if best is not None:
-            best[1][2] = True
-        out[plan["ccCardRef"]].append({**plan, "paid": best is not None})
+        out[plan["ccCardRef"]].append({**plan, "paid": plan.get("id") in settled})
     return out
 
 
@@ -691,6 +756,7 @@ def _build_spend(led: _Ledger, cfg: MobileConfig) -> tuple[dict, dict, float, li
     inc3 = sum((income[m] for m in usual_months), ZERO)
     exp3 = sum((totals[m] for m in usual_months), ZERO)
     savings_rate = round(float((inc3 - exp3) / inc3), 3) if inc3 else 0.0
+
     def split(total: Decimal, day_to_day: Decimal) -> dict:
         """A total with its fixed (excluded categories) and day-to-day parts."""
         return {
@@ -706,9 +772,7 @@ def _build_spend(led: _Ledger, cfg: MobileConfig) -> tuple[dict, dict, float, li
     by_month = [
         {
             "month": m,
-            **split(
-                sum(monthly[m].values(), ZERO), sum(flex[m].values(), ZERO)
-            ),
+            **split(sum(monthly[m].values(), ZERO), sum(flex[m].values(), ZERO)),
             # Where the month stood on this day of the month: a month in
             # progress compares with these, not with full months.
             "throughDay": {
@@ -818,11 +882,7 @@ def _build_upcoming(
             continue
         # Legs in accounts excluded from cash move no spendable money.
         outside = sum(
-            (
-                p.units.number
-                for p in legs
-                if cfg.accounts.cash_excluded(p.account)
-            ),
+            (p.units.number for p in legs if cfg.accounts.cash_excluded(p.account)),
             ZERO,
         )
         net = sum((p.units.number for p in legs), ZERO) - outside
@@ -1358,67 +1418,110 @@ def _card_events(
     return out
 
 
-def _step_events(
+def _move_events(
     led: _Ledger,
     cfg: MobileConfig,
     names: _Names,
-    steps: list[dict] | None,
+    plans: list[dict] | None,
+    settled: set[str],
     limit: str,
 ) -> list[dict]:
-    """Plan events for the agent's plan steps that move cash directly.
+    """Plan events for the planner's own moves: one-off plans and transfer
+    legs (``_transfer_legs``). Card-payment plans are not here; they shape
+    the card events.
 
-    A step counts when it has a date, a non-zero ``amount``, an ``account``
-    that is counted as cash and a status other than ``done``. Card-paid steps
-    carry no amount: their cash arrives through the card's own events. A step
-    still open after its date moves to the day after ``asOf``. A step is left
-    out once a posted or bank-pending row on its account moves the same
-    amount within ``PLAN_GRACE_DAYS`` of its date, so it is never counted
-    twice."""
+    A move counts when its account is counted as cash, its amount is not zero
+    and no bank row has paid it (``settled``). A move still unpaid after its
+    date moves to the day after ``asOf``; one more than ``MOVE_STALE_DAYS``
+    past its date is left out.
+
+    A transfer with both legs still open between two cash accounts is one
+    event: total cash does not change, so its ``amount`` is 0, ``moved`` is
+    the sum transferred and ``_legs`` moves each bank's own balance. With one
+    leg already paid, or one side not cash, the other leg stands alone."""
     out: list[dict] = []
     floor = led.asof + dt.timedelta(days=1)
-    for step in steps or []:
-        amount, account = step.get("amount"), step.get("account")
-        if step.get("status") == "done" or not step.get("date"):
-            continue
-        if not isinstance(amount, (int, float)) or isinstance(amount, bool):
+    for plan in sorted(plans or [], key=lambda p: str(p.get("date"))):
+        account, day = plan.get("account"), _valid_date(plan.get("date"))
+        if day is None or plan.get("ccCardRef") or plan.get("id") in settled:
             continue
         if not isinstance(account, str) or not cfg.accounts.is_cash(account):
             continue
-        signed = Decimal(str(amount)).quantize(Decimal("0.01"))
-        if signed == 0:
-            continue
-        try:
-            day = dt.date.fromisoformat(step["date"])
-        except ValueError:
-            continue
-        posted = any(
-            (t.flag == "*" or (t.flag == "!" and (t.meta or {}).get("pending")))
-            and abs((t.date - day).days) <= PLAN_GRACE_DAYS
-            and any(
-                p.account == account
-                and p.units.currency == "USD"
-                and (p.units.number < 0) == (signed < 0)
-                and abs(p.units.number - signed) <= PLAN_TOLERANCE
-                for p in t.postings
-            )
-            for t in led.past
-        )
-        if posted:
+        signed = moves.eval_amount(plan.get("amount")).quantize(Decimal("0.01"))
+        if signed == 0 or (led.asof - day).days > MOVE_STALE_DAYS:
             continue
         date = max(day, floor).isoformat()
         if date > limit:
             continue
         direction = "from" if signed < 0 else "to"
+        other = plan.get("_other")
+        if other:
+            toward = "to" if signed < 0 else "from"
+            here, there = names.display(account), names.display(other)
+            if here == there:
+                # Two accounts at one bank: say which is which.
+                here = f"{here} {_account_type(account)}"
+                there = f"{there} {_account_type(other)}"
+            label = plan.get("description") or f"Transfer {toward} {there}"
+            note = f"Transfer, {direction} {here}"
+        else:
+            label = _LINK.sub(
+                "", plan.get("description") or ""
+            ).strip() or names.display(account)
+            note = f"Planned, {direction} {names.display(account)}"
         out.append(
             {
                 "date": date,
-                "label": step.get("title") or "",
-                "note": f"Planned, {direction} {names.display(account)}",
+                "label": label,
+                "note": note,
                 "amount": float(signed),
                 "kind": "step",
                 "account": account,
-                "stepId": step.get("id"),
+                "planId": plan.get("id"),
                 "_paycheck": False,
+                "_transfer": plan.get("_transfer"),
+            }
+        )
+    return _pair_transfers(out, names)
+
+
+def _pair_transfers(events: list[dict], names: _Names) -> list[dict]:
+    """Fold a transfer's two open legs on one day into a single event."""
+    by_transfer: dict[tuple[str, str], list[dict]] = collections.defaultdict(list)
+    for e in events:
+        if e["_transfer"]:
+            by_transfer[(e["_transfer"], e["date"])].append(e)
+    out: list[dict] = []
+    for e in events:
+        tid = e.pop("_transfer")
+        pair = by_transfer.get((tid, e["date"]), []) if tid else []
+        if len(pair) != 2:
+            out.append(e)
+            continue
+        if e is not pair[0]:
+            continue
+        into, outof = sorted(pair, key=lambda x: -x["amount"])
+        moved = into["amount"]
+        here, there = names.display(outof["account"]), names.display(into["account"])
+        if here == there:
+            here = f"{here} {_account_type(outof['account'])}"
+            there = f"{there} {_account_type(into['account'])}"
+        custom = into["label"] if not into["label"].startswith("Transfer ") else None
+        out.append(
+            {
+                "date": e["date"],
+                "label": custom or f"Transfer to {there}",
+                "note": f"From {here}",
+                "amount": 0.0,
+                "moved": moved,
+                "kind": "step",
+                "account": None,
+                "planId": tid,
+                "_paycheck": False,
+                "_legs": [
+                    {"account": into["account"], "amount": into["amount"]},
+                    {"account": outof["account"], "amount": outof["amount"]},
+                ],
             }
         )
     return out
@@ -1527,7 +1630,7 @@ def _build_events(
     steps: list[dict] | None = None,
 ) -> tuple[list[dict], dict | None]:
     """Dated cash events through the horizon, with the running cash balance.
-    ``steps`` are ready-made events for the agent's plan steps (``_step_events``)."""
+    ``steps`` are ready-made events for the planner's own moves (``_move_events``)."""
     out: list[dict] = []
     merged: dict[tuple[int, str], dict] = {}
     limit = horizon.isoformat()
@@ -1658,12 +1761,16 @@ def build_snapshot(
     logo_token: str | None = None,
     clean_payees: bool = True,
     leave: LeaveFiles | None = None,
-    plan_steps: list[dict] | None = None,
+    plans: list[dict] | None = None,
+    transfers: list[dict] | None = None,
 ) -> dict:
     """Build the snapshot dict.
 
-    ``plan_steps`` is the agent's plan (``context.json`` ``plan``, already
-    validated): steps that move cash directly become ``step`` plan events.
+    ``plans`` is the planner's live plans that are not card payments and
+    ``transfers`` its live transfers (``journal/plan/plans.jsonl`` and
+    ``transfers.jsonl``): each becomes a ``step`` plan event until a bank row
+    pays it. The agent's ``context.json`` plan steps are tasks and never move
+    projected cash.
 
     ``cc_cards`` is the planner's per-card settings (``journal/plan/cc-cards.json``:
     ``paymentDueDay``, ``statementBalance``, ``fundingAccount`` keyed by account).
@@ -1691,10 +1798,12 @@ def build_snapshot(
     names = _Names(cfg)
     labels = cfg.payees if clean_payees else None
     a = cfg.accounts
-    plans_by_card = _index_card_plans(led, card_plans)
-    groups = _build_accounts(
-        led, cfg, names, cc_cards or {}, statements, plans_by_card
+    own_moves = [p for p in plans or [] if not p.get("ccCardRef")] + _transfer_legs(
+        transfers
     )
+    settled = _settled_moves(led, [*(card_plans or []), *own_moves])
+    plans_by_card = _index_card_plans(card_plans, settled)
+    groups = _build_accounts(led, cfg, names, cc_cards or {}, statements, plans_by_card)
     horizon = cfg.horizon(asof)
 
     series = [
@@ -1781,7 +1890,7 @@ def build_snapshot(
         expected,
         plans_by_card,
         cc_cards,
-        _step_events(led, cfg, names, plan_steps, horizon.isoformat()),
+        _move_events(led, cfg, names, own_moves, settled, horizon.isoformat()),
     )
     _project_funding(events, led, names, cfg)
     low = min(events, key=lambda e: e["balance"], default=None)

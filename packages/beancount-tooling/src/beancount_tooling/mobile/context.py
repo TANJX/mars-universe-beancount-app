@@ -19,10 +19,11 @@ shape, so a spec can bind to ``/derived/context/...`` without a missing key::
       "insights": [{"id", "kind", "title", "body", "date", "source", "amount"}],
     }
 
-A plan step's ``amount`` (signed: negative leaves cash) and ``account`` (the
-ledger path of the cash account it moves) are both null unless the step moves
-cash directly; a step with both, a date and a status other than ``done``
-becomes a ``step`` event in ``plan.events`` (see ``snapshot._step_events``).
+Plan steps are tasks and deadlines. A step's ``amount`` and ``account`` are
+still read, for files written before planned payments moved to the planner,
+but nothing counts them: projected cash comes from the forecast, the card
+statements and the planner's own plans and transfers
+(``snapshot._move_events``).
 
 ``changePct`` and ``weight`` are fractions (0.0123 is +1.23%). A missing or
 unreadable file, or a section of the wrong type, reads as empty lists and

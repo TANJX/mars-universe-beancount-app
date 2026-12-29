@@ -23,6 +23,7 @@ generate-forecast = "beancount_tooling.__main__:run_generate_forecast"
 bean-format-compat = "beancount_tooling.format_compat:main"
 normalize-payees = "beancount_tooling.__main__:run_normalize_payees"
 mobile-snapshot = "beancount_tooling.__main__:run_mobile"
+plan-check = "beancount_tooling.plan_check:main"
 
 [build-system]
 requires = ["hatchling"]

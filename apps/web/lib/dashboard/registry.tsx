@@ -419,7 +419,9 @@ function EventRow({
         )}
       </span>
       <span className="flex shrink-0 flex-col items-end @md/panel:flex-row @md/panel:items-baseline @md/panel:gap-3">
-        {e.kind === "info" || amount === null ? (
+        {isNum(e.moved) ? (
+          <Num className="text-sm text-muted-foreground">{usd(e.moved, 2)}</Num>
+        ) : e.kind === "info" || amount === null ? (
           <span className="text-xs text-muted-foreground">No cash</span>
         ) : (
           <Num

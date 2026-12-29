@@ -43,7 +43,7 @@ from beancount_tooling.mobile.assemble import (  # noqa: F401 (re-exported)
     OUT_RELATIVE,
     PLANS_RELATIVE,
     STATEMENTS_RELATIVE,
-    _load_card_plans,
+    _load_live,
     _load_cc_cards,
     _load_statements,
     assemble_snapshot,
@@ -80,7 +80,8 @@ def _logo_token(env_file: Path | None) -> str | None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="mobile-snapshot", description="Write the mobile snapshot JSON for the ledger."
+        prog="mobile-snapshot",
+        description="Write the mobile snapshot JSON for the ledger.",
     )
     parser.add_argument(
         "--asof",
