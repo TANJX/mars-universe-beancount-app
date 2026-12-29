@@ -278,9 +278,16 @@ _BRIDGE_ACCOUNT = "Assets:Pending-Transfer"
 
 
 def _is_bank_real(entry) -> bool:
-    """Posted (`*`) or a bank-side pending row (`!` with `pending:` meta)."""
-    return entry.flag == "*" or (
-        entry.flag == "!" and bool((entry.meta or {}).get("pending"))
+    """Posted (`*`) or a bank-side pending row.
+
+    A pending row is `!` with `pending:` on the transaction (fetch snapshot)
+    or `rh-id:` on a posting (Robinhood connector).
+    """
+    if entry.flag == "*":
+        return True
+    return entry.flag == "!" and (
+        bool((entry.meta or {}).get("pending"))
+        or any((p.meta or {}).get("rh-id") for p in entry.postings)
     )
 
 
@@ -294,7 +301,7 @@ def find_cc_payment_offsets(entries) -> dict[tuple[str, str, str], str]:
          Liabilities:Credit:Y +N
 
     B. **Bridged payment** via `_BRIDGE_ACCOUNT`:
-         Txn 1 (`*`, or `!` with `pending:`): Assets:Checking:X -N
+         Txn 1 (bank real):    Assets:Checking:X -N
                                Assets:Pending-Transfer +N
          Txn 2 (any flag):     Assets:Pending-Transfer -N
                                Liabilities:Credit:Y    +N
@@ -626,7 +633,8 @@ def build_grid_response(
     # 3. Pull all txns from BQL (with flag) for description + cleared-vs-scheduled
     # `pending` is the §12 snapshot id on `!` rows the bank shows as pending
     # (real money movement, unlike `tid:` forecasts), so plans can match them.
-    query = """SELECT account, date, payee, position, flag, entry_meta('pending') AS pending WHERE account ~ "^Assets:Saving" OR account ~ "^Assets:Checking" """
+    # `rh-id` is the same signal for Robinhood connector rows, on the posting.
+    query = """SELECT account, date, payee, position, flag, entry_meta('pending') AS pending, meta('rh-id') AS rh_id WHERE account ~ "^Assets:Saving" OR account ~ "^Assets:Checking" """
     rtypes, rrows = exec_query(query)
     cleared_amounts_by_date_account: dict[tuple[str, str], list[Decimal]] = defaultdict(
         list
@@ -653,7 +661,11 @@ def build_grid_response(
                 "description": _short_payee(r.payee),
             }
         )
-        if kind == "cleared" or getattr(r, "pending", None):
+        if (
+            kind == "cleared"
+            or getattr(r, "pending", None)
+            or getattr(r, "rh_id", None)
+        ):
             cleared_amounts_by_date_account[(d, r.account)].append(amount)
 
     # 4. CC projections — derive live currentBalance from the .bean ledger.
